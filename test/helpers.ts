@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import { Effect, Result, Schema } from "effect";
+import type { Digest as Crypto } from "effect/crypto";
 import { Body, Diagnostic, Digest, Plan, Reconcile, Target } from "../src/index.js";
 
-export const digest = Digest.fromTextHash((text) =>
-  createHash("sha256").update(text).digest("hex"),
-);
+const nodeHash = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** The digest that tests expect, computed without the library's own hashing. */
+export const digest = (value: Schema.Json): string => nodeHash(Digest.canonicalJson(value));
+export const customDigest = Digest.fromTextHash(nodeHash);
 
 export const Setting = Schema.Struct({ value: Schema.Number, tags: Schema.Array(Schema.String) });
 export type Setting = typeof Setting.Type;
@@ -16,7 +19,7 @@ export const setting = (value: number, ...tags: ReadonlyArray<string>): Setting 
 export const format = Plan.format({
   body: Body.jsonPatch(Setting),
   reason: Schema.String,
-  digest,
+  digest: customDigest,
 });
 
 export const resources = (
@@ -34,7 +37,11 @@ export const planOf = (
     ...input,
   });
 
-export const makePlan = (input: Parameters<typeof planOf>[0]) => Result.getOrThrow(planOf(input));
+export const makePlan = (input: Parameters<typeof planOf>[0]) => Effect.orDie(planOf(input));
+
+/** Runs an effect for a fixture that several tests share. */
+export const runFixture = <A, E>(effect: Effect.Effect<A, E, Crypto.Digest>): Promise<A> =>
+  Effect.runPromise(Effect.provide(effect, Digest.layerWebCrypto));
 
 export const failureOf = <A, E>(result: Result.Result<A, E>): E => {
   if (Result.isSuccess(result)) throw new Error("Expected a failure");

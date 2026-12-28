@@ -1,7 +1,15 @@
-import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer, Result, Schema } from "effect";
-import { Adoption, AdoptionStore, Body, Plan, Target, VersionChange } from "../src/index.js";
-import { digest, makeTarget } from "./helpers.js";
+import { expect, layer } from "@effect/vitest";
+import { Effect, Layer, Schema } from "effect";
+import {
+  Adoption,
+  AdoptionStore,
+  Body,
+  Digest,
+  Plan,
+  Target,
+  VersionChange,
+} from "../src/index.js";
+import { customDigest, makeTarget, runFixture } from "./helpers.js";
 
 /**
  * A food certificate is required of kitchen workers in California. The new policy
@@ -69,31 +77,36 @@ const evaluate = (policy: Policy, { facts }: Placement) =>
       inputs: [{ rule: rule.id }, ...facts] as ReadonlyArray<Input>,
     }));
 
-const format = VersionChange.format({ body: Body.jsonPatch(Requirement), input: Input, digest });
+const format = VersionChange.format({
+  body: Body.jsonPatch(Requirement),
+  input: Input,
+  digest: customDigest,
+});
 const makePlan = (subjects: ReadonlyArray<Placement>) =>
-  Result.getOrThrow(
-    VersionChange.plan(format, {
-      basis: "log@42",
-      from: { id: "policy@1", value: california },
-      to: { id: "policy@2", value: arizona },
-      subjects,
-      evaluate,
-      scopes: ({ client, facts }) => [client, ...facts.map(({ value }) => value).slice(1)],
-    }),
-  );
+  VersionChange.plan(format, {
+    basis: "log@42",
+    from: { id: "policy@1", value: california },
+    to: { id: "policy@2", value: arizona },
+    subjects,
+    evaluate,
+    scopes: ({ client, facts }) => [client, ...facts.map(({ value }) => value).slice(1)],
+  });
 
-describe("a requirement that moves from California to Arizona", () => {
-  const plan = makePlan(placements);
+const plan = await runFixture(makePlan(placements));
+
+layer(Digest.layerWebCrypto)("a requirement that moves from California to Arizona", (it) => {
   const lost = VersionChange.actionId("ana", "food-cert");
   const gained = VersionChange.actionId("ben", "food-cert");
 
-  it("is lost by one placement and gained by another", () => {
-    expect(plan.actions.filter(Plan.isEffective).map(({ _tag, id }) => [_tag, id])).toEqual([
-      ["Retire", lost],
-      ["Add", gained],
-    ]);
-    expect(makePlan([...placements].reverse())).toEqual(plan);
-  });
+  it.effect("is lost by one placement and gained by another", () =>
+    Effect.gen(function* () {
+      expect(plan.actions.filter(Plan.isEffective).map(({ _tag, id }) => [_tag, id])).toEqual([
+        ["Retire", lost],
+        ["Add", gained],
+      ]);
+      expect(yield* makePlan([...placements].reverse())).toEqual(plan);
+    }),
+  );
 
   it("is counted in total and by client and state", () => {
     const { byScope, total } = VersionChange.impact(plan);
@@ -123,39 +136,41 @@ describe("a requirement that moves from California to Arizona", () => {
     ]);
   });
 
-  it("is traced back to the rule and statements behind it, even from a stored plan", () => {
-    const stored = JSON.parse(JSON.stringify(Plan.encode(format, plan)));
-    const read = Result.getOrThrow(Plan.decode(format, stored));
-    expect(VersionChange.trace(read, lost)).toEqual({
-      id: lost,
-      action: "Retire",
-      basis: "log@42",
-      subject: "ana",
-      outcome: "food-cert",
-      scopes: ["bistro", "CA"],
-      from: {
-        version: "policy@1",
-        inputs: [
-          { rule: "food-ca" },
-          { statement: "ana#1", field: "role", value: "kitchen" },
-          { statement: "ana#2", field: "state", value: "CA" },
-        ],
-      },
-      to: null,
-      governedBy: "policy@2",
-      pinned: false,
-      note: null,
-    });
-    expect(VersionChange.trace(read, gained)).toMatchObject({
-      action: "Add",
-      from: null,
-      to: { version: "policy@2", inputs: [{ rule: "food-az" }, {}, { value: "AZ" }] },
-    });
-    expect(VersionChange.trace(read, "nobody/food-cert")).toBeUndefined();
-    expect(VersionChange.samples(read).map(({ id }) => id)).toEqual([lost, gained]);
-    expect(VersionChange.samples(read, { scope: "AZ" }).map(({ id }) => id)).toEqual([gained]);
-    expect(VersionChange.samples(read, { limit: 0 })).toEqual([]);
-  });
+  it.effect("is traced back to the rule and statements behind it, even from a stored plan", () =>
+    Effect.gen(function* () {
+      const stored = JSON.parse(JSON.stringify(Plan.encode(format, plan)));
+      const read = yield* Plan.decode(format, stored);
+      expect(VersionChange.trace(read, lost)).toEqual({
+        id: lost,
+        action: "Retire",
+        basis: "log@42",
+        subject: "ana",
+        outcome: "food-cert",
+        scopes: ["bistro", "CA"],
+        from: {
+          version: "policy@1",
+          inputs: [
+            { rule: "food-ca" },
+            { statement: "ana#1", field: "role", value: "kitchen" },
+            { statement: "ana#2", field: "state", value: "CA" },
+          ],
+        },
+        to: null,
+        governedBy: "policy@2",
+        pinned: false,
+        note: null,
+      });
+      expect(VersionChange.trace(read, gained)).toMatchObject({
+        action: "Add",
+        from: null,
+        to: { version: "policy@2", inputs: [{ rule: "food-az" }, {}, { value: "AZ" }] },
+      });
+      expect(VersionChange.trace(read, "nobody/food-cert")).toBeUndefined();
+      expect(VersionChange.samples(read).map(({ id }) => id)).toEqual([lost, gained]);
+      expect(VersionChange.samples(read, { scope: "AZ" }).map(({ id }) => id)).toEqual([gained]);
+      expect(VersionChange.samples(read, { limit: 0 })).toEqual([]);
+    }),
+  );
 
   it.effect("is adopted in stages", () => {
     const target = makeTarget(

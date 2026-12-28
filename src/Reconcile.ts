@@ -1,8 +1,9 @@
-import { Result, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
+import type { Digest } from "effect/crypto";
 import * as Body from "./Body.js";
 import { type BodyError, ReconcileError } from "./Diagnostic.js";
 import { compare } from "./internal/canonical.js";
-import { contentId } from "./internal/planId.js";
+import { contentId, HASH_CONCURRENCY } from "./internal/planId.js";
 import {
   type Action,
   type Format,
@@ -137,33 +138,29 @@ const order = <A, Patch, Reason>(
   return Result.succeed(out);
 };
 
-/**
- * Compares a desired set with an observed set and gives one action per resource.
- * The same inputs, in any order, give the same plan with the same id.
- *
- * Nothing here has happened yet. An action is a proposal; `Adoption` carries it
- * out and records when it is observed to be complete.
- */
-export const plan = <A, Patch, Reason>(
+/** One resource on both sides, with its digests or the reason it has none. */
+interface Pair<A> {
+  readonly id: string;
+  readonly want: Resource<A> | null;
+  readonly have: Resource<A> | null;
+  readonly digests: Result.Result<
+    { readonly before: string | null; readonly after: string | null },
+    BodyError
+  >;
+}
+
+/** The ordered actions for `pairs`, which are sorted by id. */
+const propose = <A, Patch, Reason>(
   format: Format<A, Patch, Reason>,
   input: PlanInput<A, Reason>,
-): Result.Result<Plan<A, Patch, Reason>, ReconcileError | BodyError> =>
+  desired: ReadonlyMap<string, Resource<A>>,
+  observed: ReadonlyMap<string, Resource<A>>,
+  pairs: ReadonlyArray<Pair<A>>,
+): Result.Result<ReadonlyArray<Action<A, Patch, Reason>>, ReconcileError | BodyError> =>
   Result.gen(function* () {
-    const scope = input.scope ?? "complete";
-    const desired = yield* index("desired", input.desired);
-    const observed = yield* index("observed", input.observed);
-    const digestOf = (resource: Resource<A> | null): Result.Result<string | null, BodyError> =>
-      resource === null
-        ? Result.succeed(null)
-        : Result.map(Body.encode(format.body, resource.id, resource.body), format.digest);
-
-    const ids = [...new Set([...desired.keys(), ...(scope === "complete" ? observed.keys() : [])])];
     const actions = new Map<string, Action<A, Patch, Reason>>();
-    for (const id of ids.sort(compare)) {
-      const want = desired.get(id) ?? null;
-      const have = observed.get(id) ?? null;
-      const before = yield* digestOf(have);
-      const after = yield* digestOf(want);
+    for (const { digests, have, id, want } of pairs) {
+      const { after, before } = yield* digests;
       const by = changedBy(input.base, id, before, after);
       const common = {
         id,
@@ -263,26 +260,68 @@ export const plan = <A, Patch, Reason>(
       }
     }
 
-    const ordered = yield* order(
+    return yield* order(
       [...actions.values()].map((action) => ({
         ...action,
         dependsOn: [...edges.get(action.id)!].sort(compare),
       })),
     );
+  });
+
+/**
+ * Compares a desired set with an observed set and gives one action per resource.
+ * The same inputs, in any order, give the same plan with the same id.
+ *
+ * Nothing here has happened yet. An action is a proposal; `Adoption` carries it
+ * out and records when it is observed to be complete.
+ */
+export const plan = <A, Patch, Reason>(
+  format: Format<A, Patch, Reason>,
+  input: PlanInput<A, Reason>,
+): Effect.Effect<Plan<A, Patch, Reason>, ReconcileError | BodyError, Digest.Digest> =>
+  Effect.gen(function* () {
+    const scope = input.scope ?? "complete";
+    const desired = yield* Effect.fromResult(index("desired", input.desired));
+    const observed = yield* Effect.fromResult(index("observed", input.observed));
+    const digestOf = (resource: Resource<A> | null) =>
+      resource === null
+        ? Effect.succeed(null)
+        : Effect.flatMap(
+            Effect.fromResult(Body.encode(format.body, resource.id, resource.body)),
+            format.digest,
+          );
+
+    const ids = [...new Set([...desired.keys(), ...(scope === "complete" ? observed.keys() : [])])];
+    // A failure is kept with its resource, so that the first one by id is reported.
+    const pairs = yield* Effect.forEach(
+      ids.sort(compare),
+      (id) => {
+        const want = desired.get(id) ?? null;
+        const have = observed.get(id) ?? null;
+        return Effect.all({ before: digestOf(have), after: digestOf(want) }).pipe(
+          Effect.result,
+          Effect.map((digests): Pair<A> => ({ id, want, have, digests })),
+        );
+      },
+      { concurrency: HASH_CONCURRENCY },
+    );
+    const actions = yield* Effect.fromResult(propose(format, input, desired, observed, pairs));
     const content = {
       format: PLAN_FORMAT,
       version: PLAN_VERSION,
       differ: format.body.name,
       basis: input.basis,
       scope,
-      actions: ordered,
+      actions,
     } as const;
-    const encoded = yield* Result.mapError(
-      Schema.encodeResult(format.schema)({ ...content, id: "" }),
-      (error) =>
-        new ReconcileError({ reason: "unencodable-plan", ids: [], message: error.message }),
+    const encoded = yield* Effect.fromResult(
+      Result.mapError(
+        Schema.encodeResult(format.schema)({ ...content, id: "" }),
+        (error) =>
+          new ReconcileError({ reason: "unencodable-plan", ids: [], message: error.message }),
+      ),
     );
-    return { ...content, id: contentId(format.digest, encoded as Schema.JsonObject) };
+    return { ...content, id: yield* contentId(format.digest, encoded as Schema.JsonObject) };
   });
 
 /** Whether a plan would change anything or needs someone to decide something. */

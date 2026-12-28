@@ -1,4 +1,5 @@
-import { Result, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
+import type { Digest } from "effect/crypto";
 import type { Body } from "./Body.js";
 import { type BodyError, ReconcileError } from "./Diagnostic.js";
 import type { DigestFunction } from "./Digest.js";
@@ -150,25 +151,25 @@ const unique = <T>(
 export const plan = <V, Subject extends { readonly id: string }, A, Patch, Input>(
   format: Format<A, Patch, Input>,
   input: PlanInput<V, Subject, A, Input>,
-): Result.Result<VersionPlan<A, Patch, Input>, ReconcileError | BodyError> =>
-  Result.gen(function* () {
-    const subjects = yield* unique("subjects", input.subjects, ({ id }) => id);
+): Effect.Effect<VersionPlan<A, Patch, Input>, ReconcileError | BodyError, Digest.Digest> =>
+  Effect.gen(function* () {
+    const subjects = yield* Effect.fromResult(unique("subjects", input.subjects, ({ id }) => id));
     const existing =
       input.observed === undefined
         ? undefined
-        : yield* unique("observed outcomes", input.observed, (item) =>
-            actionId(item.subject, item.outcome),
+        : yield* Effect.fromResult(
+            unique("observed outcomes", input.observed, (item) =>
+              actionId(item.subject, item.outcome),
+            ),
           );
     const observedBySubject = new Map<string, Array<ObservedOutcome<A>>>();
     for (const item of existing?.values() ?? []) {
       if (!subjects.has(item.subject)) {
-        return yield* Result.fail(
-          new ReconcileError({
-            reason: "inconsistent-snapshot",
-            ids: [item.subject],
-            message: `An outcome was observed for "${item.subject}", which is not among the subjects`,
-          }),
-        );
+        return yield* new ReconcileError({
+          reason: "inconsistent-snapshot",
+          ids: [item.subject],
+          message: `An outcome was observed for "${item.subject}", which is not among the subjects`,
+        });
       }
       const items = observedBySubject.get(item.subject) ?? [];
       items.push(item);
@@ -180,10 +181,12 @@ export const plan = <V, Subject extends { readonly id: string }, A, Patch, Input
     const decisions = new Map<string, Reconcile.Decision<Reason<Input>>>();
     for (const subject of subjects.values()) {
       const evaluate = (version: Version<V>) =>
-        unique(
-          `outcomes of "${subject.id}" under "${version.id}"`,
-          input.evaluate(version.value, subject),
-          ({ id }) => id,
+        Effect.fromResult(
+          unique(
+            `outcomes of "${subject.id}" under "${version.id}"`,
+            input.evaluate(version.value, subject),
+            ({ id }) => id,
+          ),
         );
       const from = yield* evaluate(input.from);
       const to = yield* evaluate(input.to);

@@ -10,13 +10,13 @@ The library does not know what your resources are. You supply their identity, a 
 pnpm add effect-reconcile effect
 ```
 
-There are no Node built-ins in the library. The example uses Node's hash.
+There are no Node built-ins in the library. Digests need WebCrypto, which Node, other server runtimes, and browsers on secure pages have.
 
 ## Example
 
 ```ts
-import { Effect, Layer, Result, Schema } from "effect";
-import { Adoption, AdoptionStore, Body, Plan, Reconcile, Target } from "effect-reconcile";
+import { Effect, Layer, Schema } from "effect";
+import { Adoption, AdoptionStore, Body, Digest, Plan, Reconcile, Target } from "effect-reconcile";
 
 const Queue = Schema.Struct({ retries: Schema.Number, region: Schema.String });
 
@@ -28,9 +28,9 @@ const format = Plan.format({
 
 const live = { orders: { retries: 3, region: "eu" }, legacy: { retries: 1, region: "eu" } };
 
-// Diff. Add `emails`, change `orders`, retire `legacy`.
-const plan = Result.getOrThrow(
-  Reconcile.plan(format, {
+const program = Effect.gen(function* () {
+  // Diff. Add `emails`, change `orders`, retire `legacy`.
+  const plan = yield* Reconcile.plan(format, {
     basis: "live@2026-01-31T00:00:00Z",
     desired: [
       { id: "orders", body: { retries: 5, region: "eu" } },
@@ -38,16 +38,14 @@ const plan = Result.getOrThrow(
     ],
     observed: Object.entries(live).map(([id, body]) => ({ id, body })),
     decide: (difference) => ({ reason: `queues.yaml: ${difference._tag}` }),
-  }),
-);
+  });
 
-// Store the plan, have it reviewed, and read it back.
-const json = JSON.stringify(Plan.encode(format, plan));
-const reviewed = Result.getOrThrow(Plan.decode(format, JSON.parse(json)));
+  // Store the plan, have it reviewed, and read it back.
+  const json = JSON.stringify(Plan.encode(format, plan));
+  const reviewed = yield* Plan.decode(format, JSON.parse(json));
 
-// Apply it in stages.
-const spec = { id: "adoption-1", format, plan: reviewed };
-const program = Effect.gen(function* () {
+  // Apply it in stages.
+  const spec = { id: "adoption-1", format, plan: reviewed };
   yield* Adoption.create({ ...spec, chunkSize: 10 });
   yield* Adoption.start(spec); // Fails with DriftError if the plan is stale.
   return yield* Adoption.run(spec);
@@ -56,7 +54,11 @@ const program = Effect.gen(function* () {
 const { adoption } = await Effect.runPromise(
   program.pipe(
     Effect.provide(
-      Layer.merge(AdoptionStore.layerMemory, Target.layerMemory(Object.entries(live))),
+      Layer.mergeAll(
+        AdoptionStore.layerMemory,
+        Target.layerMemory(Object.entries(live)),
+        Digest.layerWebCrypto,
+      ),
     ),
   ),
 );
@@ -118,7 +120,24 @@ const body = Body.keyedTree({
 
 ## Digests
 
-`Digest.sha256` is the default: SHA-256 of the body as JSON text with sorted keys, in lowercase hex. It is synchronous and has no platform dependency. Pass `digest` to `Plan.format` to use another.
+`Digest.sha256` is the default: SHA-256 of the body as JSON text with sorted keys, in lowercase hex. It uses the `Digest` service from `effect/crypto`, so everything that computes a digest is an `Effect` that requires that service: `Reconcile.plan`, `VersionChange.plan`, `Plan.decode`, `Plan.simulate`, and `create`, `start`, `resume`, `step`, and `run` in `Adoption`. Provide `Digest.layerWebCrypto`, which is the layer from `effect/crypto`, or your own implementation of the service.
+
+Pass `digest` to `Plan.format` or `VersionChange.format` to use another function. `Digest.fromTextHash` makes one from a synchronous hash of text, and `Digest.fromTextHashEffect` from one that is an `Effect`:
+
+```ts
+import { Schema } from "effect";
+import { Body, Digest, Plan } from "effect-reconcile";
+
+declare const hash: (text: string) => string;
+
+const format = Plan.format({
+  body: Body.jsonPatch(Schema.Json),
+  reason: Schema.String,
+  digest: Digest.fromTextHash(hash),
+});
+```
+
+Such a digest can be called without the service. Functions that take a format require it whatever its digest is, so provide `Digest.layerWebCrypto` there too; it is then not used to hash anything.
 
 ## Changing versions
 
@@ -154,7 +173,7 @@ Each is also an entry point, such as `effect-reconcile/Reconcile`.
 | `Adoption`      | Applies a plan: create, start, step, run, pause, resume, abort.            |
 | `AdoptionStore` | The service that stores progress, and an in-memory layer.                  |
 | `Target`        | The service that observes and changes resources, and an in-memory layer.   |
-| `Digest`        | The digest function type, the default SHA-256, and canonical JSON.         |
+| `Digest`        | The default SHA-256, its WebCrypto layer, custom digests, canonical JSON.  |
 | `Diagnostic`    | Tagged errors.                                                             |
 
 ## License

@@ -1,21 +1,30 @@
 import { assert, describe, expect, it } from "@effect/vitest";
 import { Effect, Exit, Layer } from "effect";
+import type { Digest as Crypto } from "effect/crypto";
 import { TestClock } from "effect/testing";
-import { Adoption, AdoptionStore, Diagnostic, Target } from "../src/index.js";
-import { digest, format, makePlan, makeTarget, resources, setting } from "./helpers.js";
+import { Adoption, AdoptionStore, Diagnostic, Digest, Target } from "../src/index.js";
+import { digest, format, makePlan, makeTarget, resources, runFixture, setting } from "./helpers.js";
 
 const observed = { b: setting(1), c: setting(1), d: setting(1) };
 const desired = { a: setting(1), b: setting(2), d: setting(1), e: setting(5) };
-const plan = makePlan({ desired: resources(desired), observed: resources(observed) });
+const plan = await runFixture(
+  makePlan({ desired: resources(desired), observed: resources(observed) }),
+);
 const spec = { id: "adoption-1", format, plan };
 
 type Fake = ReturnType<typeof makeTarget>;
 const provide =
   (target: Fake) =>
-  <A, E>(effect: Effect.Effect<A, E, Target.Target | AdoptionStore.AdoptionStore>) =>
+  <A, E>(
+    effect: Effect.Effect<A, E, Target.Target | AdoptionStore.AdoptionStore | Crypto.Digest>,
+  ) =>
     effect.pipe(
       Effect.provide(
-        Layer.mergeAll(AdoptionStore.layerMemory, Layer.succeed(Target.Target, target.service)),
+        Layer.mergeAll(
+          AdoptionStore.layerMemory,
+          Layer.succeed(Target.Target, target.service),
+          Digest.layerWebCrypto,
+        ),
       ),
     );
 const begin = (chunkSize: number, using: Adoption.Spec<any, any, any> = spec) =>
@@ -95,12 +104,12 @@ describe("adoption", () => {
 
   it.effect("sends the whole body, the patch, and the preconditions", () => {
     const target = makeTarget(observed);
-    const versioned = makePlan({
-      desired: resources({ b: setting(2) }),
-      observed: [{ id: "b", body: setting(1), version: "1" }],
-    });
-    const using = { ...spec, plan: versioned };
     return Effect.gen(function* () {
+      const versioned = yield* makePlan({
+        desired: resources({ b: setting(2) }),
+        observed: [{ id: "b", body: setting(1), version: "1" }],
+      });
+      const using = { ...spec, plan: versioned };
       yield* begin(1, using);
       yield* Adoption.run(using);
       expect(target.requests).toEqual([
@@ -127,7 +136,11 @@ describe("adoption", () => {
       expect(yield* target.observe("c")).toBeNull();
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(AdoptionStore.layerMemory, Target.layerMemory(Object.entries(observed))),
+        Layer.mergeAll(
+          AdoptionStore.layerMemory,
+          Target.layerMemory(Object.entries(observed)),
+          Digest.layerWebCrypto,
+        ),
       ),
     ),
   );
@@ -155,14 +168,14 @@ describe("drift", () => {
   it.effect("notices a new version even if the body looks the same", () => {
     const target = makeTarget({ b: setting(1) });
     target.write("b", setting(1));
-    const using = {
-      ...spec,
-      plan: makePlan({
-        desired: resources({ b: setting(2) }),
-        observed: [{ id: "b", body: setting(1), version: "1" }],
-      }),
-    };
     return Effect.gen(function* () {
+      const using = {
+        ...spec,
+        plan: yield* makePlan({
+          desired: resources({ b: setting(2) }),
+          observed: [{ id: "b", body: setting(1), version: "1" }],
+        }),
+      };
       const error = yield* Effect.flip(begin(1, using));
       assert(error._tag === "DriftError");
       expect(error.drift).toEqual([{ id: "b", reason: "version", expected: "1", actual: "2" }]);
@@ -325,15 +338,15 @@ describe("crashes and failures", () => {
 
   it.effect("finishes a replacement that was cut off halfway", () => {
     const target = makeTarget({ b: setting(1) });
-    const using = {
-      ...spec,
-      plan: makePlan({
-        desired: resources({ b: setting(2) }),
-        observed: resources({ b: setting(1) }),
-        decide: () => ({ reason: "", action: "replace" }),
-      }),
-    };
     return Effect.gen(function* () {
+      const using = {
+        ...spec,
+        plan: yield* makePlan({
+          desired: resources({ b: setting(2) }),
+          observed: resources({ b: setting(1) }),
+          decide: () => ({ reason: "", action: "replace" }),
+        }),
+      };
       yield* begin(1, using);
       target.hooks.before = ({ id }) =>
         Effect.andThen(
@@ -376,18 +389,18 @@ describe("proposed, attempted, and complete", () => {
     const target = makeTarget({});
     target.hooks.defer = true;
     const body = setting(1);
-    const using = {
-      ...spec,
-      plan: makePlan({
-        observed: [],
-        desired: [
-          { id: "a", body },
-          { id: "b", body },
-          { id: "c", body, dependsOn: ["a"] },
-        ],
-      }),
-    };
     return Effect.gen(function* () {
+      const using = {
+        ...spec,
+        plan: yield* makePlan({
+          observed: [],
+          desired: [
+            { id: "a", body },
+            { id: "b", body },
+            { id: "c", body, dependsOn: ["a"] },
+          ],
+        }),
+      };
       yield* begin(1, using);
       const waiting = yield* Adoption.run(using);
       // Accepted is not done: the adoption is still running, and "c" has not been sent.
@@ -414,11 +427,11 @@ describe("proposed, attempted, and complete", () => {
     const target = makeTarget({});
     target.hooks.defer = true;
     target.hooks.after = ({ id }) => Effect.sync(() => target.write(id, setting(99)));
-    const using = {
-      ...spec,
-      plan: makePlan({ observed: [], desired: resources({ a: setting(1) }) }),
-    };
     return Effect.gen(function* () {
+      const using = {
+        ...spec,
+        plan: yield* makePlan({ observed: [], desired: resources({ a: setting(1) }) }),
+      };
       yield* begin(1, using);
       const { adoption, items } = yield* Adoption.run(using);
       expect(adoption.failure).toMatchObject({ reason: "drift", id: "a" });
@@ -428,8 +441,9 @@ describe("proposed, attempted, and complete", () => {
 });
 
 describe("create", () => {
-  const reasonOf = <A>(effect: Effect.Effect<A, unknown, AdoptionStore.AdoptionStore>) =>
-    Effect.map(Effect.flip(effect), (error) => (error as Diagnostic.AdoptionError).reason);
+  const reasonOf = <A>(
+    effect: Effect.Effect<A, unknown, AdoptionStore.AdoptionStore | Crypto.Digest>,
+  ) => Effect.map(Effect.flip(effect), (error) => (error as Diagnostic.AdoptionError).reason);
 
   it.effect("rejects what it cannot carry out", () =>
     Effect.gen(function* () {
@@ -443,31 +457,31 @@ describe("create", () => {
       );
       yield* Adoption.create({ ...spec, chunkSize: 1 });
       expect(yield* reasonOf(Adoption.create({ ...spec, chunkSize: 1 }))).toBe("already-exists");
-      const other = makePlan({ desired: [], observed: [] });
+      const other = yield* makePlan({ desired: [], observed: [] });
       expect(
         yield* reasonOf(
           Adoption.start({ ...spec, plan: other }).pipe(Effect.provide(Target.layerMemory())),
         ),
       ).toBe("wrong-plan");
-    }).pipe(Effect.provide(AdoptionStore.layerMemory)),
+    }).pipe(Effect.provide(Layer.merge(AdoptionStore.layerMemory, Digest.layerWebCrypto))),
   );
 
   it.effect("leaves out blocked actions and their dependents only when allowed", () => {
     const body = setting(1);
-    const using = {
-      ...spec,
-      plan: makePlan({
-        observed: [],
-        desired: [
-          { id: "a", body },
-          { id: "b", body },
-          { id: "c", body, dependsOn: ["a"] },
-        ],
-        decide: ({ id }) => ({ reason: "", action: id === "a" ? "block" : undefined }),
-      }),
-    };
     const target = makeTarget({});
     return Effect.gen(function* () {
+      const using = {
+        ...spec,
+        plan: yield* makePlan({
+          observed: [],
+          desired: [
+            { id: "a", body },
+            { id: "b", body },
+            { id: "c", body, dependsOn: ["a"] },
+          ],
+          decide: ({ id }) => ({ reason: "", action: id === "a" ? "block" : undefined }),
+        }),
+      };
       expect(yield* reasonOf(Adoption.create({ ...using, chunkSize: 1 }))).toBe("plan-blocked");
       yield* Adoption.create({ ...using, chunkSize: 1, allowBlocked: true });
       yield* Adoption.start(using);

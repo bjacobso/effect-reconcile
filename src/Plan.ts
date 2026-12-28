@@ -1,9 +1,10 @@
-import { Result, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
+import type { Digest } from "effect/crypto";
 import * as Body from "./Body.js";
 import { type BodyError, type Drift, DriftError, PlanDecodeError } from "./Diagnostic.js";
 import { type DigestFunction, sha256 } from "./Digest.js";
 import { compare } from "./internal/canonical.js";
-import { contentId } from "./internal/planId.js";
+import { contentId, HASH_CONCURRENCY } from "./internal/planId.js";
 
 export const PLAN_FORMAT = "effect-reconcile/plan";
 export const PLAN_VERSION = 1;
@@ -105,7 +106,7 @@ export interface Format<A, Patch, Reason> {
 export const format = <A, Patch, Reason>(options: {
   readonly body: Body.Body<A, Patch>;
   readonly reason: Schema.ConstraintCodec<Reason, unknown>;
-  /** Defaults to `Digest.sha256`. */
+  /** Defaults to `Digest.sha256`. One that needs no service can be given as it is. */
   readonly digest?: DigestFunction | undefined;
 }): Format<A, Patch, Reason> => {
   const reason = Schema.toCodecJson(options.reason);
@@ -153,12 +154,8 @@ export const encode = <A, Patch, Reason>(
   plan: Plan<A, Patch, Reason>,
 ): Schema.Json => Schema.encodeSync(format.schema)(plan);
 
-/**
- * Reads a plan from parsed JSON. It fails if the plan was made with another
- * differ, has unknown fields, or no longer matches its own id. The id is a
- * checksum, not a signature: whoever can edit a plan can also recompute it.
- */
-export const decode = <A, Patch, Reason>(
+/** Everything `decode` checks except the id. */
+const decodeContent = <A, Patch, Reason>(
   format: Format<A, Patch, Reason>,
   input: unknown,
 ): Result.Result<Plan<A, Patch, Reason>, PlanDecodeError> => {
@@ -183,11 +180,28 @@ export const decode = <A, Patch, Reason>(
   }
   const decoded = Schema.decodeUnknownResult(format.schema, { onExcessProperty: "error" })(input);
   if (Result.isFailure(decoded)) return fail("schema", decoded.failure.message);
-  if (contentId(format.digest, input as Schema.JsonObject) !== decoded.success.id) {
-    return fail("digest-mismatch", "The plan's content does not match its id");
-  }
   return Result.succeed(decoded.success);
 };
+
+/**
+ * Reads a plan from parsed JSON. It fails if the plan was made with another
+ * differ, has unknown fields, or no longer matches its own id. The id is a
+ * checksum, not a signature: whoever can edit a plan can also recompute it.
+ */
+export const decode = <A, Patch, Reason>(
+  format: Format<A, Patch, Reason>,
+  input: unknown,
+): Effect.Effect<Plan<A, Patch, Reason>, PlanDecodeError, Digest.Digest> =>
+  Effect.gen(function* () {
+    const plan = yield* Effect.fromResult(decodeContent(format, input));
+    if ((yield* contentId(format.digest, input as Schema.JsonObject)) !== plan.id) {
+      return yield* new PlanDecodeError({
+        reason: "digest-mismatch",
+        message: "The plan's content does not match its id",
+      });
+    }
+    return plan;
+  });
 
 export interface Counts {
   readonly add: number;
@@ -265,29 +279,40 @@ export const simulate = <A, Patch, Reason>(
   format: Format<A, Patch, Reason>,
   plan: Plan<A, Patch, Reason>,
   observed: ReadonlyArray<Resource<A>>,
-): Result.Result<
+): Effect.Effect<
   ReadonlyArray<{ readonly id: string; readonly body: A }>,
-  BodyError | DriftError
+  BodyError | DriftError,
+  Digest.Digest
 > =>
-  Result.gen(function* () {
+  Effect.gen(function* () {
     const resources = new Map(observed.map((resource) => [resource.id, resource]));
     const bodies = new Map(observed.map(({ id, body }) => [id, body]));
-    const drift: Array<Drift> = [];
-    for (const action of plan.actions.filter(isEffective)) {
-      const resource = resources.get(action.id);
-      const actual =
+    const effective = plan.actions.filter(isEffective);
+    // Encoded in order, so that the first body that cannot be is the one reported.
+    const encoded = yield* Effect.forEach(effective, ({ id }) => {
+      const resource = resources.get(id);
+      return Effect.fromResult(
         resource === undefined
-          ? null
-          : {
-              digest: format.digest(yield* Body.encode(format.body, action.id, resource.body)),
-              version: resource.version,
-            };
-      const found = driftOf(action, actual);
-      if (found !== undefined) drift.push(found);
-    }
-    if (drift.length > 0) return yield* Result.fail(driftError(plan.id, drift));
+          ? Result.succeed(undefined)
+          : Body.encode(format.body, id, resource.body),
+      );
+    });
+    // `undefined` stands for a missing resource, because a body can be `null`.
+    const digests = yield* Effect.forEach(
+      encoded,
+      (body) => (body === undefined ? Effect.undefined : format.digest(body)),
+      { concurrency: HASH_CONCURRENCY },
+    );
+    const drift = effective.flatMap((action, i) => {
+      const digest = digests[i];
+      const version = resources.get(action.id)?.version;
+      return driftOf(action, digest === undefined ? null : { digest, version }) ?? [];
+    });
+    if (drift.length > 0) return yield* driftError(plan.id, drift);
     for (const action of plan.actions) {
-      const after = yield* bodyAfter(format, action, bodies.get(action.id) ?? null);
+      const after = yield* Effect.fromResult(
+        bodyAfter(format, action, bodies.get(action.id) ?? null),
+      );
       if (after === null) bodies.delete(action.id);
       else bodies.set(action.id, after);
     }

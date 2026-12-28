@@ -1,4 +1,5 @@
 import { Clock, Effect, Result, Schema } from "effect";
+import type { Digest } from "effect/crypto";
 import {
   type Adoption,
   AdoptionStore,
@@ -17,7 +18,7 @@ import {
   type DriftError,
   type TargetError,
 } from "./Diagnostic.js";
-import { contentId } from "./internal/planId.js";
+import { contentId, HASH_CONCURRENCY } from "./internal/planId.js";
 import * as Plan from "./Plan.js";
 import { Target } from "./Target.js";
 
@@ -114,19 +115,20 @@ const verifyPlan = <A, Patch, Reason>({
   format,
   id,
   plan,
-}: Spec<A, Patch, Reason>): Effect.Effect<void, AdoptionError> => {
-  const encoded = Schema.encodeResult(format.schema)(plan);
-  return Result.isSuccess(encoded) &&
-    contentId(format.digest, encoded.success as Schema.JsonObject) === plan.id
-    ? Effect.void
-    : Effect.fail(
-        new AdoptionError({
-          reason: "invalid-plan",
-          id,
-          message: "The plan's content does not match its id",
-        }),
-      );
-};
+}: Spec<A, Patch, Reason>): Effect.Effect<void, AdoptionError, Digest.Digest> =>
+  Effect.gen(function* () {
+    const encoded = Schema.encodeResult(format.schema)(plan);
+    if (
+      Result.isFailure(encoded) ||
+      (yield* contentId(format.digest, encoded.success as Schema.JsonObject)) !== plan.id
+    ) {
+      return yield* new AdoptionError({
+        reason: "invalid-plan",
+        id,
+        message: "The plan's content does not match its id",
+      });
+    }
+  });
 
 const load = <A, Patch, Reason>(
   spec: Spec<A, Patch, Reason>,
@@ -154,7 +156,7 @@ export const create = <A, Patch, Reason>(
     readonly chunkSize: number;
     readonly allowBlocked?: boolean | undefined;
   },
-): Effect.Effect<Snapshot, StoreFailure, AdoptionStore> =>
+): Effect.Effect<Snapshot, StoreFailure, AdoptionStore | Digest.Digest> =>
   Effect.gen(function* () {
     const { chunkSize, id, plan } = spec;
     if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) {
@@ -205,23 +207,35 @@ export const create = <A, Patch, Reason>(
     return { adoption, items };
   });
 
-interface Current<A> {
-  readonly digest: string;
+interface Observed<A> {
+  readonly encoded: Schema.Json;
   readonly version: string | undefined;
   readonly body: A;
+}
+
+interface Current<A> extends Observed<A> {
+  readonly digest: string;
 }
 
 const observe = <A, Patch, Reason>(
   format: Plan.Format<A, Patch, Reason>,
   id: string,
-): Effect.Effect<Current<A> | null, TargetError | BodyError, Target> =>
+): Effect.Effect<Observed<A> | null, TargetError | BodyError, Target> =>
   Effect.gen(function* () {
     const observation = yield* (yield* Target).observe(id);
     if (observation === null) return null;
     const body = yield* Effect.fromResult(Body.decode(format.body, id, observation.body));
     const encoded = yield* Effect.fromResult(Body.encode(format.body, id, body));
-    return { digest: format.digest(encoded), version: observation.version, body };
+    return { encoded, version: observation.version, body };
   });
+
+const withDigest = <A, Patch, Reason>(
+  format: Plan.Format<A, Patch, Reason>,
+  observed: Observed<A> | null,
+): Effect.Effect<Current<A> | null, never, Digest.Digest> =>
+  observed === null
+    ? Effect.succeed(null)
+    : Effect.map(format.digest(observed.encoded), (digest) => ({ ...observed, digest }));
 
 /** Compares what was observed with what the action needs, given what was already tried. */
 const compare = <A, Patch, Reason>(
@@ -241,16 +255,26 @@ const compare = <A, Patch, Reason>(
 const preflight = <A, Patch, Reason>(
   { format, plan }: Spec<A, Patch, Reason>,
   items: ReadonlyArray<Item>,
-): Effect.Effect<void, DriftError | TargetError | BodyError, Target> =>
+): Effect.Effect<void, DriftError | TargetError | BodyError, Target | Digest.Digest> =>
   Effect.gen(function* () {
     const open = new Map(items.filter(isOpen).map((item) => [item.id, item]));
-    const drift: Array<Drift> = [];
-    for (const action of plan.actions) {
-      const item = open.get(action.id);
-      if (item === undefined) continue;
-      const result = compare(action, item, yield* observe(format, action.id));
-      if (typeof result === "object") drift.push(result);
-    }
+    // The target is asked about one resource at a time; only the hashing overlaps.
+    const observations = yield* Effect.forEach(
+      plan.actions.filter(({ id }) => open.has(id)),
+      (action) =>
+        Effect.map(observe(format, action.id), (observed) => ({
+          action,
+          item: open.get(action.id)!,
+          observed,
+        })),
+    );
+    const results = yield* Effect.forEach(
+      observations,
+      ({ action, item, observed }) =>
+        Effect.map(withDigest(format, observed), (current) => compare(action, item, current)),
+      { concurrency: HASH_CONCURRENCY },
+    );
+    const drift = results.filter((result): result is Drift => typeof result === "object");
     if (drift.length > 0) return yield* Plan.driftError(plan.id, drift);
   });
 
@@ -262,7 +286,7 @@ const begin = <A, Patch, Reason>(
 ): Effect.Effect<
   Snapshot,
   StoreFailure | DriftError | TargetError | BodyError,
-  AdoptionStore | Target
+  AdoptionStore | Target | Digest.Digest
 > =>
   Effect.gen(function* () {
     yield* verifyPlan(spec);
@@ -303,7 +327,7 @@ const advance = <A, Patch, Reason>(
   { format, id: adoptionId, plan }: Spec<A, Patch, Reason>,
   action: Plan.Action<A, Patch, Reason>,
   initial: Item,
-): Effect.Effect<Item, StoreFailure | Stop, AdoptionStore | Target> =>
+): Effect.Effect<Item, StoreFailure | Stop, AdoptionStore | Target | Digest.Digest> =>
   Effect.gen(function* () {
     const store = yield* AdoptionStore;
     const target = yield* Target;
@@ -329,7 +353,8 @@ const advance = <A, Patch, Reason>(
       });
     /** Settles the item if the change shows, and otherwise gives the unchanged state. */
     const check = Effect.gen(function* () {
-      const current = yield* Effect.mapError(observe(format, id), stop);
+      const observed = yield* Effect.mapError(observe(format, id), stop);
+      const current = yield* withDigest(format, observed);
       const result = compare(action, item, current);
       if (typeof result === "object") {
         return yield* Effect.fail(new Stop({ reason: "drift", id, message: describe(result) }));
@@ -341,21 +366,20 @@ const advance = <A, Patch, Reason>(
     const current = yield* check;
     if (item.status === "complete" || item.acknowledged || !Plan.isEffective(action)) return item;
 
-    const prepared = Result.gen(function* () {
-      const after = yield* Plan.bodyAfter(format, action, current?.body ?? null);
-      const body = after === null ? null : yield* Body.encode(format.body, id, after);
-      if ((body === null ? null : format.digest(body)) !== action.after) {
-        return yield* Result.fail(
-          new BodyError({
-            reason: "patch",
-            id,
-            message: "The patched body does not match the plan's digest",
-          }),
-        );
+    const prepared = Effect.gen(function* () {
+      const after = yield* Effect.fromResult(Plan.bodyAfter(format, action, current?.body ?? null));
+      const body =
+        after === null ? null : yield* Effect.fromResult(Body.encode(format.body, id, after));
+      if ((body === null ? null : yield* format.digest(body)) !== action.after) {
+        return yield* new BodyError({
+          reason: "patch",
+          id,
+          message: "The patched body does not match the plan's digest",
+        });
       }
       return body;
     });
-    const body = yield* Effect.mapError(Effect.fromResult(prepared), stop);
+    const body = yield* Effect.mapError(prepared, stop);
     // Stored before anything is sent, so that a crash leaves a record of the attempt.
     yield* save({ status: "attempted", attempts: item.attempts + 1, error: null });
     yield* target
@@ -384,7 +408,7 @@ const chunk = <A, Patch, Reason>(
 ): Effect.Effect<
   Snapshot & { readonly progressed: boolean },
   StoreFailure,
-  AdoptionStore | Target
+  AdoptionStore | Target | Digest.Digest
 > =>
   Effect.gen(function* () {
     const store = yield* AdoptionStore;
@@ -444,7 +468,7 @@ export const step = <A, Patch, Reason>(spec: Spec<A, Patch, Reason>) =>
  */
 export const run = <A, Patch, Reason>(
   spec: Spec<A, Patch, Reason>,
-): Effect.Effect<Snapshot, StoreFailure, AdoptionStore | Target> =>
+): Effect.Effect<Snapshot, StoreFailure, AdoptionStore | Target | Digest.Digest> =>
   Effect.gen(function* () {
     yield* verifyPlan(spec);
     while (true) {

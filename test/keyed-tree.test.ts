@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Result, Schema } from "effect";
-import { Body, KeyedArray, KeyedTree, Plan, Reconcile } from "../src/index.js";
+import { Effect, Result, Schema } from "effect";
+import { Body, Digest, KeyedArray, KeyedTree, Plan, Reconcile } from "../src/index.js";
 import { failureOf } from "./helpers.js";
 
 const Cell = Schema.Struct({ id: Schema.String, text: Schema.String });
@@ -214,31 +214,33 @@ describe("KeyedTree", () => {
     ).toBeInstanceOf(KeyedArray.KeyedArrayError);
   });
 
-  it("is a plan body: the change survives encoding and applies to the observed resource", () => {
-    const format = Plan.format({
-      body: Body.keyedTree({ schema: Sheet, arrays }),
-      reason: Schema.String,
-    });
-    const before = sheet([row("r1", "ab")]);
-    const after = sheet([{ ...row("r1", "ab"), cells: [cell("r1a"), cell("r1new"), cell("r1b")] }]);
-    const plan = Result.getOrThrow(
-      Reconcile.plan(format, {
-        basis: "b1",
-        desired: [{ id: "sheet", body: after }],
-        observed: [{ id: "sheet", body: before }],
-        decide: ({ _tag }) => ({ reason: _tag }),
-      }),
-    );
-    const decoded = Result.getOrThrow(Plan.decode(format, Plan.encode(format, plan)));
-    const [action] = decoded.actions;
-    expect(decoded.differ).toBe("keyed-tree");
-    expect(action).toMatchObject({
-      _tag: "Change",
-      patch: [{ op: "array", path: ["/layout/rows", "r1", "/cells"] }],
-    });
-    const simulated = Result.getOrThrow(
-      Plan.simulate(format, decoded, [{ id: "sheet", body: before }]),
-    );
-    expect(simulated).toEqual([{ id: "sheet", body: after }]);
-  });
+  it.effect(
+    "is a plan body: the change survives encoding and applies to the observed resource",
+    () =>
+      Effect.gen(function* () {
+        const format = Plan.format({
+          body: Body.keyedTree({ schema: Sheet, arrays }),
+          reason: Schema.String,
+        });
+        const before = sheet([row("r1", "ab")]);
+        const after = sheet([
+          { ...row("r1", "ab"), cells: [cell("r1a"), cell("r1new"), cell("r1b")] },
+        ]);
+        const plan = yield* Reconcile.plan(format, {
+          basis: "b1",
+          desired: [{ id: "sheet", body: after }],
+          observed: [{ id: "sheet", body: before }],
+          decide: ({ _tag }) => ({ reason: _tag }),
+        });
+        const decoded = yield* Plan.decode(format, Plan.encode(format, plan));
+        const [action] = decoded.actions;
+        expect(decoded.differ).toBe("keyed-tree");
+        expect(action).toMatchObject({
+          _tag: "Change",
+          patch: [{ op: "array", path: ["/layout/rows", "r1", "/cells"] }],
+        });
+        const simulated = yield* Plan.simulate(format, decoded, [{ id: "sheet", body: before }]);
+        expect(simulated).toEqual([{ id: "sheet", body: after }]);
+      }).pipe(Effect.provide(Digest.layerWebCrypto)),
+  );
 });
