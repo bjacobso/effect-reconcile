@@ -2,6 +2,7 @@ import { type Differ, type JsonPatch, Result, Schema } from "effect";
 import { BodyError } from "./Diagnostic.js";
 import { JsonPatchSchema } from "./internal/jsonPatch.js";
 import * as KeyedArray from "./KeyedArray.js";
+import * as KeyedTree from "./KeyedTree.js";
 
 /** How the bodies of a plan's resources are encoded, compared, and patched. */
 export interface Body<A, Patch> {
@@ -48,6 +49,15 @@ export const keyedArray = <Item>(
     schema: Schema.Array(options.item),
     patch: KeyedArray.Patch,
     differ: KeyedArray.differ(options),
+  });
+
+/** A body that is an object with keyed arrays inside it, at any depth. See `KeyedTree`. */
+export const keyedTree = <A>(options: KeyedTree.Options<A>): Body<A, KeyedTree.Patch> =>
+  make({
+    name: "keyed-tree",
+    schema: options.schema,
+    patch: KeyedTree.Patch,
+    differ: KeyedTree.differ(options),
   });
 
 const messageOf = (cause: unknown): string =>

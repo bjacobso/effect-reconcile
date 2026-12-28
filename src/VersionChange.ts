@@ -67,7 +67,8 @@ export type VersionPlan<A, Patch, Input> = Plan.Plan<A, Patch, Reason<Input>>;
 export const format = <A, Patch, Input>(options: {
   readonly body: Body<A, Patch>;
   readonly input: Schema.ConstraintCodec<Input, unknown>;
-  readonly digest: DigestFunction;
+  /** Defaults to `Digest.sha256`. */
+  readonly digest?: DigestFunction | undefined;
 }): Format<A, Patch, Input> => {
   const evidence = Schema.NullOr(
     Schema.Struct({ version: Schema.String, inputs: Schema.Array(options.input) }),

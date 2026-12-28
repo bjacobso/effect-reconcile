@@ -8,6 +8,7 @@ export class KeyedArrayError extends Data.TaggedError("KeyedArrayError")<{
     | "duplicate-key"
     | "invalid-item"
     | "unknown-key"
+    | "unknown-path"
     | "key-mismatch"
     | "invalid-patch";
   readonly message: string;
@@ -101,16 +102,26 @@ export const similarItems =
       : undefined;
   };
 
-interface Entry<Item> {
+/** An item with its key and its encoded JSON. */
+export interface Entry<Item> {
   readonly key: string;
   readonly item: Item;
   readonly json: Schema.Json;
 }
 
-const duplicate = (key: string) =>
+/** The error for two items that share a key. */
+export const duplicate = (key: string) =>
   new KeyedArrayError({
     reason: "duplicate-key",
     message: `Two items have the key ${JSON.stringify(key)}`,
+    key,
+  });
+
+/** The error for an item whose key changed under a patch that should have kept it. */
+export const keyMismatch = (key: string, actual: string) =>
+  new KeyedArrayError({
+    reason: "key-mismatch",
+    message: `The item patched as ${JSON.stringify(key)} has the key ${JSON.stringify(actual)}`,
     key,
   });
 
@@ -178,6 +189,53 @@ const pairRenames = <Item>(
 };
 
 /**
+ * {@link diff} over items already keyed. `shallow` picks the part of an item
+ * that `change` and `rename` patches describe; an `add` always holds the whole item.
+ */
+export const diffEntries = <Item>(
+  before: ReadonlyMap<string, Entry<Item>>,
+  after: ReadonlyMap<string, Entry<Item>>,
+  matchRename?: RenameMatcher<Item> | undefined,
+  shallow: (json: Schema.Json) => Schema.Json = (json) => json,
+): Patch => {
+  const removed = [...before.values()].filter(({ key }) => !after.has(key));
+  const added = [...after.values()].filter(({ key }) => !before.has(key));
+  const renames =
+    matchRename === undefined ? new Map<string, never>() : pairRenames(matchRename, removed, added);
+  const renamedFrom = new Set([...renames.values()].map(({ from }) => from.key));
+
+  const out: Array<Operation> = [];
+  for (const { key } of removed) if (!renamedFrom.has(key)) out.push({ op: "remove", key });
+  for (const [key, { from, inferred }] of renames)
+    out.push({
+      op: "rename",
+      key,
+      from: from.key,
+      patch: JsonPatch.get(shallow(from.json), shallow(after.get(key)!.json)),
+      inferred,
+    });
+
+  const positions = new Map([...before.keys()].map((key, index) => [key, index]));
+  const positionOf = (key: string) => positions.get(renames.get(key)?.from.key ?? key);
+  const survivors = [...after.keys()].filter((key) => positionOf(key) !== undefined);
+  const run = longestIncreasing(survivors.map((key) => positionOf(key)!));
+  const stationary = new Set(survivors.filter((_, index) => run.has(index)));
+
+  let previous: string | null = null;
+  for (const { key, json } of after.values()) {
+    const old = before.get(key);
+    if (positionOf(key) === undefined) out.push({ op: "add", key, follows: previous, value: json });
+    else if (!stationary.has(key)) out.push({ op: "move", key, follows: previous });
+    if (old !== undefined) {
+      const patch = JsonPatch.get(shallow(old.json), shallow(json));
+      if (patch.length > 0) out.push({ op: "change", key, patch });
+    }
+    previous = key;
+  }
+  return out;
+};
+
+/**
  * The operations that turn one array into another. Inserting an item is one
  * `add`, and only items outside the longest run that kept its order are `move`d.
  */
@@ -189,55 +247,37 @@ export const diff = <Item>(
   Result.gen(function* () {
     const before = yield* entriesOf(options, oldItems);
     const after = yield* entriesOf(options, newItems);
-    const removed = [...before.values()].filter(({ key }) => !after.has(key));
-    const added = [...after.values()].filter(({ key }) => !before.has(key));
-    const renames =
-      options.matchRename === undefined
-        ? new Map<string, never>()
-        : pairRenames(options.matchRename, removed, added);
-    const renamedFrom = new Set([...renames.values()].map(({ from }) => from.key));
-
-    const out: Array<Operation> = [];
-    for (const { key } of removed) if (!renamedFrom.has(key)) out.push({ op: "remove", key });
-    for (const [key, { from, inferred }] of renames)
-      out.push({
-        op: "rename",
-        key,
-        from: from.key,
-        patch: JsonPatch.get(from.json, after.get(key)!.json),
-        inferred,
-      });
-
-    const positions = new Map([...before.keys()].map((key, index) => [key, index]));
-    const positionOf = (key: string) => positions.get(renames.get(key)?.from.key ?? key);
-    const survivors = [...after.keys()].filter((key) => positionOf(key) !== undefined);
-    const run = longestIncreasing(survivors.map((key) => positionOf(key)!));
-    const stationary = new Set(survivors.filter((_, index) => run.has(index)));
-
-    let previous: string | null = null;
-    for (const { key, json } of after.values()) {
-      const old = before.get(key);
-      if (positionOf(key) === undefined)
-        out.push({ op: "add", key, follows: previous, value: json });
-      else if (!stationary.has(key)) out.push({ op: "move", key, follows: previous });
-      if (old !== undefined) {
-        const patch = JsonPatch.get(old.json, json);
-        if (patch.length > 0) out.push({ op: "change", key, patch });
-      }
-      previous = key;
-    }
-    return out;
+    return diffEntries(before, after, options.matchRename);
   });
 
-/** Applies operations in sequence, failing if one names a key that is not there. */
-export const apply = <Item>(
-  options: Options<Item>,
+/** How {@link applyEntries} builds an item from JSON and patches one. */
+export interface ApplyHooks<Item> {
+  readonly entryOf: (key: string, json: Schema.Json) => Result.Result<Entry<Item>, KeyedArrayError>;
+  readonly patchItem: (
+    key: string,
+    json: Schema.Json,
+    patch: JsonPatch.JsonPatch,
+  ) => Result.Result<Schema.Json, KeyedArrayError>;
+}
+
+/** The error for a patch that does not fit the item it names. */
+export const invalidPatch = (key: string, cause: unknown) =>
+  new KeyedArrayError({
+    reason: "invalid-patch",
+    message: `The patch does not fit the item ${JSON.stringify(key)}`,
+    key,
+    cause,
+  });
+
+/** {@link apply} over items already keyed. */
+export const applyEntries = <Item>(
+  initial: ReadonlyArray<Entry<Item>>,
   patch: Patch,
-  items: ReadonlyArray<Item>,
-): Result.Result<ReadonlyArray<Item>, KeyedArrayError> =>
+  hooks: ApplyHooks<Item>,
+): Result.Result<ReadonlyArray<Entry<Item>>, KeyedArrayError> =>
   Result.gen(function* () {
-    const decode = Schema.decodeUnknownResult(Schema.toCodecJson(options.item));
-    const entries = [...(yield* entriesOf(options, items)).values()];
+    const entries = [...initial];
+    const { entryOf } = hooks;
 
     const find = (key: string): Result.Result<number, KeyedArrayError> => {
       const index = entries.findIndex((entry) => entry.key === key);
@@ -255,32 +295,8 @@ export const apply = <Item>(
       entries.some((entry) => entry.key === key)
         ? Result.fail(duplicate(key))
         : Result.succeed(undefined);
-    const entryOf = (key: string, json: Schema.Json): Result.Result<Entry<Item>, KeyedArrayError> =>
-      Result.flatMap(Result.mapError(decode(json), invalidItem), (item) =>
-        options.key(item) === key
-          ? Result.succeed({ key, item, json })
-          : Result.fail(
-              new KeyedArrayError({
-                reason: "key-mismatch",
-                message: `The item patched as ${JSON.stringify(key)} has the key ${JSON.stringify(options.key(item))}`,
-                key,
-              }),
-            ),
-      );
     const patched = (key: string, json: Schema.Json, itemPatch: JsonPatch.JsonPatch) =>
-      Result.flatMap(
-        Result.try({
-          try: () => JsonPatch.apply(itemPatch, json),
-          catch: (cause) =>
-            new KeyedArrayError({
-              reason: "invalid-patch",
-              message: `The patch does not fit the item ${JSON.stringify(key)}`,
-              key,
-              cause,
-            }),
-        }),
-        (next) => entryOf(key, next),
-      );
+      Result.flatMap(hooks.patchItem(key, json, itemPatch), (next) => entryOf(key, next));
     const insert = (entry: Entry<Item>, after: string | null) =>
       Result.map(after === null ? Result.succeed(-1) : find(after), (index) => {
         entries.splice(index + 1, 0, entry);
@@ -303,7 +319,32 @@ export const apply = <Item>(
         else entries[index] = yield* patched(key, entries[index]!.json, operation.patch);
       }
     }
-    return entries.map(({ item }) => item);
+    return entries;
+  });
+
+/** Applies operations in sequence, failing if one names a key that is not there. */
+export const apply = <Item>(
+  options: Options<Item>,
+  patch: Patch,
+  items: ReadonlyArray<Item>,
+): Result.Result<ReadonlyArray<Item>, KeyedArrayError> =>
+  Result.gen(function* () {
+    const decode = Schema.decodeUnknownResult(Schema.toCodecJson(options.item));
+    const entries = [...(yield* entriesOf(options, items)).values()];
+    const next = yield* applyEntries(entries, patch, {
+      entryOf: (key, json) =>
+        Result.flatMap(Result.mapError(decode(json), invalidItem), (item) =>
+          options.key(item) === key
+            ? Result.succeed({ key, item, json })
+            : Result.fail(keyMismatch(key, options.key(item))),
+        ),
+      patchItem: (key, json, itemPatch) =>
+        Result.try({
+          try: () => JsonPatch.apply(itemPatch, json),
+          catch: (cause) => invalidPatch(key, cause),
+        }),
+    });
+    return next.map(({ item }) => item);
   });
 
 /**

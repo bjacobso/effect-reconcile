@@ -57,6 +57,10 @@
       "types": "./dist/KeyedArray.d.ts",
       "import": "./dist/KeyedArray.js"
     },
+    "./KeyedTree": {
+      "types": "./dist/KeyedTree.d.ts",
+      "import": "./dist/KeyedTree.js"
+    },
     "./Plan": {
       "types": "./dist/Plan.d.ts",
       "import": "./dist/Plan.js"

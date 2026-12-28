@@ -2,7 +2,7 @@
 
 Desired state against observed state for [Effect](https://effect.website) v4: compare two sets, review the difference as a plan, and apply it in stages.
 
-The library does not know what your resources are. You supply their identity, a schema, a digest function, and the reasons behind each action. It does no storage or networking; those sit behind two services that you implement.
+The library does not know what your resources are. You supply their identity, a schema, and the reasons behind each action. It does no storage or networking; those sit behind two services that you implement.
 
 ## Installation
 
@@ -15,9 +15,8 @@ There are no Node built-ins in the library. The example uses Node's hash.
 ## Example
 
 ```ts
-import { createHash } from "node:crypto";
 import { Effect, Layer, Result, Schema } from "effect";
-import { Adoption, AdoptionStore, Body, Digest, Plan, Reconcile, Target } from "effect-reconcile";
+import { Adoption, AdoptionStore, Body, Plan, Reconcile, Target } from "effect-reconcile";
 
 const Queue = Schema.Struct({ retries: Schema.Number, region: Schema.String });
 
@@ -25,7 +24,6 @@ const Queue = Schema.Struct({ retries: Schema.Number, region: Schema.String });
 const format = Plan.format({
   body: Body.jsonPatch(Queue),
   reason: Schema.String,
-  digest: Digest.fromTextHash((text) => createHash("sha256").update(text).digest("hex")),
 });
 
 const live = { orders: { retries: 3, region: "eu" }, legacy: { retries: 1, region: "eu" } };
@@ -82,6 +80,46 @@ Each resource gets one action, with digests of its body before and after and you
 
 Read both sets from one consistent snapshot and name it in `basis`. The library cannot check this.
 
+## Bodies
+
+A `Change` holds a patch made by the plan's differ. There are three, and `Body.make` takes your own.
+
+| Body              | Use it when                                                                         |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| `Body.jsonPatch`  | Arrays are short or their order carries no identity. Items are matched by position. |
+| `Body.keyedArray` | The body is an array of items that each have a key.                                 |
+| `Body.keyedTree`  | The body is an object with keyed arrays inside it, at any depth.                    |
+
+With keys, inserting an item is one `add` wherever it lands, and the items after it are untouched:
+
+```ts
+import { Schema } from "effect";
+import { Body, KeyedTree } from "effect-reconcile";
+
+const Column = Schema.Struct({ id: Schema.String, label: Schema.String });
+const Table = Schema.Struct({
+  id: Schema.String,
+  columns: Schema.Array(Column),
+});
+const Board = Schema.Struct({ title: Schema.String, tables: Schema.Array(Table) });
+
+const body = Body.keyedTree({
+  schema: Board,
+  arrays: {
+    "/tables": {
+      key: KeyedTree.property("id"),
+      arrays: { "/columns": { key: KeyedTree.property("id") } },
+    },
+  },
+});
+// A column added to the table `t1` becomes one step:
+// { op: "array", path: ["/tables", "t1", "/columns"], operations: [{ op: "add", ... }] }
+```
+
+## Digests
+
+`Digest.sha256` is the default: SHA-256 of the body as JSON text with sorted keys, in lowercase hex. It is synchronous and has no platform dependency. Pass `digest` to `Plan.format` to use another.
+
 ## Changing versions
 
 `VersionChange.plan` evaluates an old and a new version of something against the same subjects, using your evaluator, and gives an ordinary plan. `pin` keeps chosen outcomes on the old version. `VersionChange.impact` counts the effects in total and by scope, and `VersionChange.trace` follows an action back to the inputs your evaluator reported.
@@ -112,10 +150,11 @@ Each is also an entry point, such as `effect-reconcile/Reconcile`.
 | `Plan`          | The plan format: encode, decode, count, and simulate.                      |
 | `Body`          | How bodies are compared. JSON Patch by default, or your own differ.        |
 | `KeyedArray`    | A differ for arrays of keyed items, with `move` and inferred `rename`.     |
+| `KeyedTree`     | The same for keyed arrays inside an object, at any depth.                  |
 | `Adoption`      | Applies a plan: create, start, step, run, pause, resume, abort.            |
 | `AdoptionStore` | The service that stores progress, and an in-memory layer.                  |
 | `Target`        | The service that observes and changes resources, and an in-memory layer.   |
-| `Digest`        | The digest function type and canonical JSON.                               |
+| `Digest`        | The digest function type, the default SHA-256, and canonical JSON.         |
 | `Diagnostic`    | Tagged errors.                                                             |
 
 ## License

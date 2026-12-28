@@ -1,7 +1,7 @@
 import { Result, Schema } from "effect";
 import * as Body from "./Body.js";
 import { type BodyError, type Drift, DriftError, PlanDecodeError } from "./Diagnostic.js";
-import type { DigestFunction } from "./Digest.js";
+import { type DigestFunction, sha256 } from "./Digest.js";
 import { compare } from "./internal/canonical.js";
 import { contentId } from "./internal/planId.js";
 
@@ -105,7 +105,8 @@ export interface Format<A, Patch, Reason> {
 export const format = <A, Patch, Reason>(options: {
   readonly body: Body.Body<A, Patch>;
   readonly reason: Schema.ConstraintCodec<Reason, unknown>;
-  readonly digest: DigestFunction;
+  /** Defaults to `Digest.sha256`. */
+  readonly digest?: DigestFunction | undefined;
 }): Format<A, Patch, Reason> => {
   const reason = Schema.toCodecJson(options.reason);
   const base = {
@@ -138,7 +139,12 @@ export const format = <A, Patch, Reason>(options: {
       ]),
     ),
   });
-  return { body: options.body, reason, digest: options.digest, schema: Schema.toCodecJson(schema) };
+  return {
+    body: options.body,
+    reason,
+    digest: options.digest ?? sha256,
+    schema: Schema.toCodecJson(schema),
+  };
 };
 
 /** A plan as JSON, for review or storage. */
